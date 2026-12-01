@@ -332,6 +332,13 @@ Los `AuditLogEntry` se insertan en la **misma unidad de trabajo** que la operaci
   cualquier fallo o cancelación revierte ambos, así el guardado de negocio y la inserción de los
   logs son todo-o-nada.
 
+`SaveChanges(acceptAllChangesOnSuccess: false)` está soportado: cada sentencia de negocio se ejecuta
+una sola vez, los registros de auditoría se insertan en la misma transacción y las entidades de
+negocio siguen `Added`/`Modified`/`Deleted` hasta que llame a `ChangeTracker.AcceptAllChanges()`.
+**Límite:** con la estrategia de reintentos de EF Core habilitada (p. ej. `EnableRetryOnFailure`) y
+sin transacción del llamador, el interceptor no puede observar el flag y los cambios se aceptan al
+finalizar con éxito (igualmente se escriben una sola vez).
+
 ```csharp
 public class ProductTransaction(ApplicationDbContext context)
     : GenericTransaction(context), IProductTransaction;

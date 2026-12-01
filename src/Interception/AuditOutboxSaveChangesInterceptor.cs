@@ -69,7 +69,16 @@ namespace IATec.Shared.Persistence.EF.AuditOutbox.Interception;
 /// rethrown to the caller instead (never swallowed). Caller transactions and ambient transactions
 /// remain the caller's responsibility, as in plain EF Core: they must wrap the work in
 /// <c>Database.CreateExecutionStrategy()</c>. The nested save always accepts changes on success, so
-/// <c>SaveChanges(acceptAllChangesOnSuccess: false)</c> is not honored on this path.
+/// <c>SaveChanges(acceptAllChangesOnSuccess: false)</c> is not honored on this path: the flag is only
+/// published through the <see cref="DbContext.SavingChanges"/> event, raised before the interceptor
+/// runs, so it cannot be observed here. Every business and audit statement still runs exactly once.
+/// </para>
+/// <para>
+/// <b><c>acceptAllChangesOnSuccess: false</c>.</b> Without a retrying strategy the flag is honored:
+/// the business entries are still Added/Modified/Deleted when the audit rows are materialized, so they
+/// are set aside while the nested save runs (it writes the <c>AuditLogEntry</c> rows only, never the
+/// business statements a second time) and restored afterwards. The caller sees them pending and calls
+/// <see cref="ChangeTracker.AcceptAllChanges"/> when it chooses.
 /// </para>
 /// <para>
 /// <b>Re-entrancy.</b> Inserting the <c>AuditLogEntry</c> rows triggers another
@@ -462,20 +471,25 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
             if (newEntries.Count == 0)
                 return;
 
-            context.Set<AuditLogEntry>().AddRange(newEntries);
+            // The nested save must write the audit rows only: business changes still pending after
+            // SaveChanges(acceptAllChangesOnSuccess: false) are set aside and restored afterwards.
+            using (PendingChangesSuspension.Begin(context))
+            {
+                context.Set<AuditLogEntry>().AddRange(newEntries);
 
-            // A DedupKey unique violation that slips past the pre-check (concurrent writer) is NOT
-            // swallowed: on PostgreSQL it aborts the whole transaction, so reporting success would
-            // let the commit silently roll the business operation back. It propagates like any other
-            // failure and the business save fails with it.
-            try
-            {
-                context.SaveChanges();
-            }
-            catch
-            {
-                DetachLogEntries(context, newEntries);
-                throw;
+                // A DedupKey unique violation that slips past the pre-check (concurrent writer) is NOT
+                // swallowed: on PostgreSQL it aborts the whole transaction, so reporting success would
+                // let the commit silently roll the business operation back. It propagates like any
+                // other failure and the business save fails with it.
+                try
+                {
+                    context.SaveChanges();
+                }
+                catch
+                {
+                    DetachLogEntries(context, newEntries);
+                    throw;
+                }
             }
         }
         finally
@@ -503,17 +517,21 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
             if (newEntries.Count == 0)
                 return;
 
-            await context.Set<AuditLogEntry>().AddRangeAsync(newEntries, cancellationToken);
+            // See Materialize: only the audit rows are written, and a unique violation propagates
+            // instead of being reported as success.
+            using (PendingChangesSuspension.Begin(context))
+            {
+                await context.Set<AuditLogEntry>().AddRangeAsync(newEntries, cancellationToken);
 
-            // See Materialize: a unique violation propagates instead of being reported as success.
-            try
-            {
-                await context.SaveChangesAsync(cancellationToken);
-            }
-            catch
-            {
-                DetachLogEntries(context, newEntries);
-                throw;
+                try
+                {
+                    await context.SaveChangesAsync(cancellationToken);
+                }
+                catch
+                {
+                    DetachLogEntries(context, newEntries);
+                    throw;
+                }
             }
         }
         finally
@@ -819,6 +837,81 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     private static bool IsChanged(EntityEntry entry)
     {
         return entry.State is EntityState.Added or EntityState.Modified or EntityState.Deleted;
+    }
+
+    /// <summary>
+    /// Sets aside, for the duration of the nested audit-insert save, every tracked entry that is
+    /// still Added, Modified or Deleted after the business save, and restores it exactly on dispose.
+    /// </summary>
+    /// <remarks>
+    /// Entries are still pending at this point only when the caller asked
+    /// <c>SaveChanges(acceptAllChangesOnSuccess: false)</c>: their statements already executed, so the
+    /// nested save (which always accepts) would execute them a second time and accept them on the
+    /// caller's behalf. They are marked <c>Unchanged</c> so the nested save writes the audit rows
+    /// only, with automatic change detection off so a Deleted entry whose values were edited is not
+    /// re-detected as Modified. Marking a Modified entry <c>Unchanged</c> reverts its current values
+    /// to the original ones, so those values and the modified-property flags are snapshotted and
+    /// put back on restore. After a default save nothing is pending and this is a no-op apart from
+    /// the detection switch.
+    /// </remarks>
+    private sealed class PendingChangesSuspension : IDisposable
+    {
+        private readonly DbContext _context;
+        private readonly bool _autoDetectChanges;
+        private readonly List<SuspendedEntry> _suspended;
+
+        private PendingChangesSuspension(DbContext context, List<SuspendedEntry> suspended)
+        {
+            _context = context;
+            _autoDetectChanges = context.ChangeTracker.AutoDetectChangesEnabled;
+            _suspended = suspended;
+        }
+
+        public static PendingChangesSuspension Begin(DbContext context)
+        {
+            var suspended = context.ChangeTracker.Entries()
+                .Where(IsChanged)
+                .Select(entry => new SuspendedEntry(
+                    entry,
+                    entry.State,
+                    entry.CurrentValues.Clone(),
+                    entry.Properties.Where(p => p.IsModified).Select(p => p.Metadata.Name).ToArray()))
+                .ToList();
+
+            var suspension = new PendingChangesSuspension(context, suspended);
+            context.ChangeTracker.AutoDetectChangesEnabled = false;
+
+            foreach (var item in suspended)
+                item.Entry.State = EntityState.Unchanged;
+
+            return suspension;
+        }
+
+        public void Dispose()
+        {
+            _context.ChangeTracker.AutoDetectChangesEnabled = _autoDetectChanges;
+
+            foreach (var item in _suspended)
+            {
+                if (item.State != EntityState.Modified)
+                {
+                    item.Entry.State = item.State;
+                    continue;
+                }
+
+                // Still Unchanged: put the edited values back, then flag exactly the properties that
+                // were modified (including ones explicitly flagged without a value change).
+                item.Entry.CurrentValues.SetValues(item.CurrentValues);
+                foreach (var property in item.ModifiedProperties)
+                    item.Entry.Property(property).IsModified = true;
+            }
+        }
+
+        private sealed record SuspendedEntry(
+            EntityEntry Entry,
+            EntityState State,
+            PropertyValues CurrentValues,
+            string[] ModifiedProperties);
     }
 
     /// <summary>

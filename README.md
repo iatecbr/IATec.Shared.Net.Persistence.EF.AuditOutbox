@@ -331,6 +331,13 @@ The `AuditLogEntry` rows are inserted within the **same unit of work** as the bu
   business statements run, inserts the logs in it and commits only after both succeed; any failure
   or cancellation rolls back both, so the business save and the log insert are all-or-nothing.
 
+`SaveChanges(acceptAllChangesOnSuccess: false)` is supported: every business statement runs exactly
+once, the audit rows are inserted in the same transaction, and the business entities stay
+`Added`/`Modified`/`Deleted` until you call `ChangeTracker.AcceptAllChanges()`. **Limit:** with
+EF Core's retrying execution strategy enabled (e.g. `EnableRetryOnFailure`) and no caller
+transaction, the flag cannot be observed by the interceptor and the changes are accepted on success
+(still written exactly once).
+
 ```csharp
 public class ProductTransaction(ApplicationDbContext context)
     : GenericTransaction(context), IProductTransaction;
