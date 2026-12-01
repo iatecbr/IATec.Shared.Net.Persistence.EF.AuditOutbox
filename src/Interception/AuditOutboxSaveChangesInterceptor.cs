@@ -134,9 +134,8 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// <param name="options">The audit outbox configuration (e.g. the container key for payloads).</param>
     /// <param name="currentUser">Supplies the identifier of the user associated with the operation.</param>
     /// <remarks>
-    /// The dependencies are kept on the interceptor so later sub-tasks (payload construction and
-    /// <c>AuditLogEntry</c> insertion) can use them without changing the public surface. This phase
-    /// only performs the capture and does not yet read them.
+    /// The options supply the container key and the current user supplies the actor written into each
+    /// audit payload when the <c>AuditLogEntry</c> rows are materialized.
     /// </remarks>
     public AuditOutboxSaveChangesInterceptor(AuditOutboxOptions options, ICurrentUser currentUser)
     {
@@ -145,11 +144,17 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     }
 
     /// <summary>
-    /// Captures the audit information from the change tracker before the changes are persisted.
+    /// Captures the audit information from the change tracker before the changes are persisted and,
+    /// when there is something to audit and the caller owns no transaction, opens the local
+    /// transaction (or runs the whole unit inside a retrying execution strategy).
     /// </summary>
     /// <param name="eventData">Contextual information about the save operation.</param>
     /// <param name="result">The current interception result.</param>
-    /// <returns>The unmodified interception result; this phase does not alter the save.</returns>
+    /// <returns>
+    /// The unmodified interception result, except under a retrying execution strategy, where the
+    /// save is performed here as one retriable unit and its result is returned as the suppressed
+    /// result.
+    /// </returns>
     public override InterceptionResult<int> SavingChanges(
         DbContextEventData eventData,
         InterceptionResult<int> result)
@@ -185,12 +190,18 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     }
 
     /// <summary>
-    /// Captures the audit information from the change tracker before the changes are persisted.
+    /// Captures the audit information from the change tracker before the changes are persisted and,
+    /// when there is something to audit and the caller owns no transaction, opens the local
+    /// transaction (or runs the whole unit inside a retrying execution strategy).
     /// </summary>
     /// <param name="eventData">Contextual information about the save operation.</param>
     /// <param name="result">The current interception result.</param>
     /// <param name="cancellationToken">A token to observe while waiting for the task to complete.</param>
-    /// <returns>The unmodified interception result; this phase does not alter the save.</returns>
+    /// <returns>
+    /// The unmodified interception result, except under a retrying execution strategy, where the
+    /// save is performed here as one retriable unit and its result is returned as the suppressed
+    /// result.
+    /// </returns>
     public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
         DbContextEventData eventData,
         InterceptionResult<int> result,
@@ -361,7 +372,8 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
             try
             {
                 var count = await ctx.SaveChangesAsync(token);
-                await transaction.CommitAsync(token);
+                // Not cancellable once both saves succeeded (see CommitOwnedTransactionAsync).
+                await transaction.CommitAsync(CancellationToken.None);
                 return count;
             }
             catch (Exception exception) when (!ctx.ChangeTracker.HasChanges())
@@ -416,8 +428,10 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
         if (!TryReleaseOwnedTransaction(context, out var transaction))
             return;
 
+        // Both statements already succeeded: a token cancelled now must not turn a possibly-completed
+        // COMMIT into an ambiguous cancellation, so the commit itself is not cancellable.
         await using (transaction)
-            await transaction.CommitAsync(cancellationToken);
+            await transaction.CommitAsync(CancellationToken.None);
     }
 
     /// <summary>

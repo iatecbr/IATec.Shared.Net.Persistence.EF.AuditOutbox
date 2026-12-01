@@ -375,6 +375,12 @@ levels:
    engines such as PostgreSQL the violation aborts the whole transaction and a silent discard would
    turn the commit into a silent rollback. Retry the unit of work; the pre-check then drops the key.
 
+**Retrying after a failed save.** When the audit insert fails, the whole unit is rolled back in the
+database, but EF Core has already accepted the business changes in the change tracker. Calling
+`SaveChanges()` again on the same context therefore finds nothing to save and returns `0` without
+error. To retry, re-create the entities (or `ChangeTracker.Clear()` and add them again) and save
+again; do not rely on a plain second `SaveChanges()` call.
+
 If EF Core's retrying execution strategy is enabled, run the complete unit of work inside
 `DbContext.Database.CreateExecutionStrategy().ExecuteAsync(...)`: retries must include the
 transaction and both saves, not just one `SaveChangesAsync` call.

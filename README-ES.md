@@ -377,6 +377,13 @@ niveles:
    convertiría el commit en un rollback silencioso. Reintente la unidad de trabajo; el pre-chequeo
    descartará entonces la clave.
 
+**Reintento tras un guardado fallido.** Cuando falla la inserción de auditoría, toda la unidad se
+revierte en la base de datos, pero EF Core ya aceptó los cambios de negocio en el seguimiento de
+cambios. Llamar de nuevo a `SaveChanges()` en el mismo contexto no encuentra nada que guardar y
+devuelve `0` sin error. Para reintentar, vuelva a crear las entidades (o use
+`ChangeTracker.Clear()` y agréguelas de nuevo) y guarde otra vez; no confíe en una segunda llamada
+simple a `SaveChanges()`.
+
 Si está habilitada la estrategia de reintentos de EF Core, ejecute la unidad de trabajo completa
 con `DbContext.Database.CreateExecutionStrategy().ExecuteAsync(...)`: los reintentos deben incluir
 la transacción y ambos guardados, no solo una llamada a `SaveChangesAsync`.
