@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using IATec.Shared.Domain.Contracts.Entities;
 using IATec.Shared.Persistence.EF.AuditOutbox.Abstractions;
 using IATec.Shared.Persistence.EF.AuditOutbox.Configuration;
@@ -6,6 +7,7 @@ using IATec.Shared.Persistence.EF.AuditOutbox.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 
 namespace IATec.Shared.Persistence.EF.AuditOutbox.Interception;
@@ -51,6 +53,23 @@ namespace IATec.Shared.Persistence.EF.AuditOutbox.Interception;
 /// statements execute, so the business save and the log insert run in the same transaction; it is
 /// committed only after both succeeded and rolled back (disposed) when either fails, is cancelled
 /// or hits a concurrency conflict (Requirement 4.3/4.4).
+/// </para>
+/// <para>
+/// <b>Retrying execution strategies.</b> <c>SavingChanges</c> runs <i>before</i> EF Core enters its
+/// execution strategy, and a retrying strategy (e.g. Npgsql <c>EnableRetryOnFailure</c>) rejects a
+/// transaction that is already open when it starts. So, when the strategy retries on failure and
+/// there is no caller transaction, the interceptor does not open the local transaction itself: it
+/// runs the whole unit (begin transaction, business save, audit insert, commit) as ONE retriable
+/// block of the strategy, through a nested save that takes the caller-transaction path above, and
+/// suppresses the outer save with that result. A transient failure anywhere in the unit therefore
+/// rolls back the business rows and the audit rows together and retries them together.
+/// The audit rows can only be built after the business save accepted its changes (generated keys),
+/// so a failure of the audit insert is NOT retried: the tracker no longer holds the business changes,
+/// and a retry would commit an empty unit and report success. That failure is rolled back and
+/// rethrown to the caller instead (never swallowed). Caller transactions and ambient transactions
+/// remain the caller's responsibility, as in plain EF Core: they must wrap the work in
+/// <c>Database.CreateExecutionStrategy()</c>. The nested save always accepts changes on success, so
+/// <c>SaveChanges(acceptAllChangesOnSuccess: false)</c> is not honored on this path.
 /// </para>
 /// <para>
 /// <b>Re-entrancy.</b> Inserting the <c>AuditLogEntry</c> rows triggers another
@@ -135,7 +154,17 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
         try
         {
             if (CapturePending(context) && !HasCallerTransaction(context))
+            {
+                var strategy = context.Database.CreateExecutionStrategy();
+                if (strategy.RetriesOnFailure)
+                {
+                    // The nested save captures again, inside the transaction the strategy block opens.
+                    CapturedByContext.Remove(context);
+                    return InterceptionResult<int>.SuppressWithResult(SaveWithRetry(context, strategy));
+                }
+
                 TrackOwnedTransaction(context, context.Database.BeginTransaction());
+            }
         }
         catch
         {
@@ -167,7 +196,17 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
         try
         {
             if (CapturePending(context) && !HasCallerTransaction(context))
+            {
+                var strategy = context.Database.CreateExecutionStrategy();
+                if (strategy.RetriesOnFailure)
+                {
+                    CapturedByContext.Remove(context);
+                    return InterceptionResult<int>.SuppressWithResult(
+                        await SaveWithRetryAsync(context, strategy, cancellationToken));
+                }
+
                 TrackOwnedTransaction(context, await context.Database.BeginTransactionAsync(cancellationToken));
+            }
         }
         catch
         {
@@ -267,6 +306,65 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     }
 
     private static bool IsMaterializing(DbContext context) => MaterializingContexts.TryGetValue(context, out _);
+
+    /// <summary>
+    /// Runs the save as one retriable unit of the retrying execution strategy: the nested save runs
+    /// inside a transaction that already exists, so it audits through the caller-transaction path and
+    /// this block owns the commit. Disposing the uncommitted transaction on failure rolls everything
+    /// back before a retry. A failure that happens after the business changes were accepted (tracker
+    /// clean) is not retriable, so it is carried out of the strategy and rethrown to the caller.
+    /// </summary>
+    private static int SaveWithRetry(DbContext context, IExecutionStrategy strategy)
+    {
+        ExceptionDispatchInfo? notRetriable = null;
+
+        var saved = strategy.Execute(context, ctx =>
+        {
+            using var transaction = ctx.Database.BeginTransaction();
+            try
+            {
+                var count = ctx.SaveChanges();
+                transaction.Commit();
+                return count;
+            }
+            catch (Exception exception) when (!ctx.ChangeTracker.HasChanges())
+            {
+                notRetriable = ExceptionDispatchInfo.Capture(exception);
+                return 0;
+            }
+        });
+
+        notRetriable?.Throw();
+        return saved;
+    }
+
+    /// <inheritdoc cref="SaveWithRetry"/>
+    private static async Task<int> SaveWithRetryAsync(
+        DbContext context,
+        IExecutionStrategy strategy,
+        CancellationToken cancellationToken)
+    {
+        ExceptionDispatchInfo? notRetriable = null;
+
+        var saved = await strategy.ExecuteAsync(context, async (ctx, token) =>
+        {
+            await using var transaction = await ctx.Database.BeginTransactionAsync(token);
+            try
+            {
+                var count = await ctx.SaveChangesAsync(token);
+                await transaction.CommitAsync(token);
+                return count;
+            }
+            catch (Exception exception) when (!ctx.ChangeTracker.HasChanges())
+            {
+                notRetriable = ExceptionDispatchInfo.Capture(exception);
+                return 0;
+            }
+        }, cancellationToken);
+
+        notRetriable?.Throw();
+        return saved;
+    }
 
     /// <summary>
     /// Whether the save already runs inside a transaction owned by the caller (explicit
@@ -617,7 +715,10 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     {
         var captured = new List<CapturedEntry>();
 
-        foreach (var entry in context.ChangeTracker.Entries())
+        // Snapshot: resolving the action looks up other tracked entries (removed owned instances).
+        var entries = context.ChangeTracker.Entries().ToList();
+
+        foreach (var entry in entries)
         {
             if (entry.Entity is not IEntity entity)
                 continue;
@@ -626,7 +727,7 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
             if (source is null)
                 continue;
 
-            var action = ResolveAction(entry);
+            var action = ResolveAction(entry, entries);
             if (action is null)
                 continue;
 
@@ -656,12 +757,12 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// owned instance leaves the root Unchanged while the owned entries are marked Added/Deleted, so
     /// this method attributes that change back to the owning entity.
     /// </remarks>
-    private static string? ResolveAction(EntityEntry entry)
+    private static string? ResolveAction(EntityEntry entry, List<EntityEntry> trackedEntries)
     {
         if (StateToAction.TryGetValue(entry.State, out var action))
             return action;
 
-        if (entry.State == EntityState.Unchanged && HasModifiedOwnedMembers(entry))
+        if (entry.State == EntityState.Unchanged && HasModifiedOwnedMembers(entry, trackedEntries))
             return AuditActions.Modified;
 
         return null;
@@ -670,18 +771,49 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// <summary>
     /// Determines whether any owned reference of the given entry has pending changes.
     /// </summary>
-    private static bool HasModifiedOwnedMembers(EntityEntry entry)
+    private static bool HasModifiedOwnedMembers(EntityEntry entry, List<EntityEntry> trackedEntries)
     {
         // Owned value objects (e.g. mapped via OwnsOne) surface as owned reference entries.
         // Replacing the owned instance marks these targets as Added/Deleted/Modified while the
         // owning root stays Unchanged, so inspecting them detects the change.
         foreach (var reference in entry.References)
         {
-            if (reference.TargetEntry is { } target && target.Metadata.IsOwned() && IsChanged(target))
+            if (reference.TargetEntry is { } target)
+            {
+                if (target.Metadata.IsOwned() && IsChanged(target))
+                    return true;
+            }
+            else if (HasRemovedOwnedInstance(entry, reference, trackedEntries))
+            {
                 return true;
+            }
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Whether an owned reference that is now <c>null</c> held an instance that was removed: the
+    /// root has no target entry to inspect any more, so the removed (Deleted) owned entry is found
+    /// among the tracked entries through the ownership foreign key.
+    /// </summary>
+    private static bool HasRemovedOwnedInstance(
+        EntityEntry owner,
+        ReferenceEntry reference,
+        List<EntityEntry> trackedEntries)
+    {
+        if (reference.Metadata is not INavigation { ForeignKey: { IsOwnership: true } ownership } navigation ||
+            navigation.IsOnDependent)
+            return false;
+
+        var ownerKey = ownership.PrincipalKey.Properties.Select(p => owner.Property(p.Name).CurrentValue).ToArray();
+
+        return trackedEntries.Any(candidate =>
+            candidate.State == EntityState.Deleted &&
+            candidate.Metadata == ownership.DeclaringEntityType &&
+            ownership.Properties
+                .Select(p => candidate.Property(p.Name).CurrentValue)
+                .SequenceEqual(ownerKey));
     }
 
     private static bool IsChanged(EntityEntry entry)
