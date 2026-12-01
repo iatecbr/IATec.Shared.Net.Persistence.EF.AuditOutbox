@@ -43,11 +43,14 @@ namespace IATec.Shared.Persistence.EF.AuditOutbox.Interception;
 /// <para>
 /// <b>Atomicity.</b> The <c>AuditLogEntry</c> rows are inserted through a second
 /// <see cref="DbContext.SaveChanges()"/> on the same context. When the business operation already
-/// runs inside an ambient transaction (<see cref="DatabaseFacade.CurrentTransaction"/> is not
-/// <c>null</c> — e.g. opened by the core <c>GenericTransaction</c>), the log insert simply enlists
-/// in it, so a rollback discards both. When there is no ambient transaction, the interceptor opens
-/// a <b>local</b> transaction, saves the logs and commits it, so the business save and the log
-/// insert are all-or-nothing (Requirement 4.3/4.4).
+/// runs inside a caller transaction (<see cref="DatabaseFacade.CurrentTransaction"/> or an ambient
+/// <see cref="System.Transactions.Transaction"/> — e.g. opened by the core
+/// <c>GenericTransaction</c>), the log insert simply enlists in it and the caller keeps full control
+/// of commit/rollback. When there is no caller transaction and there is something to audit, the
+/// interceptor opens a <b>local</b> transaction in the capture phase, <i>before</i> the business
+/// statements execute, so the business save and the log insert run in the same transaction; it is
+/// committed only after both succeeded and rolled back (disposed) when either fails, is cancelled
+/// or hits a concurrency conflict (Requirement 4.3/4.4).
 /// </para>
 /// <para>
 /// <b>Re-entrancy.</b> Inserting the <c>AuditLogEntry</c> rows triggers another
@@ -79,6 +82,21 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
 
     private static readonly object MaterializingMarker = new();
 
+    // Local transactions opened by this interceptor (no caller transaction) for the save in flight.
+    private static readonly ConditionalWeakTable<DbContext, IDbContextTransaction> OwnedTransactions = new();
+
+    // DbContext.SaveChangesFailed also fires for DbUpdateConcurrencyException, which EF Core does not
+    // route through the interceptor's SaveChangesFailed; it is subscribed while a local transaction
+    // is open so that path rolls back too (AbortSave is idempotent). The nested audit-insert save is
+    // ignored: its failure propagates out of Materialize and aborts the outer save, which rolls back.
+    private static readonly EventHandler<SaveChangesFailedEventArgs> AbortOnSaveChangesFailed =
+        static (sender, _) =>
+        {
+            var context = (DbContext)sender!;
+            if (!IsMaterializing(context))
+                AbortSave(context);
+        };
+
     private readonly AuditOutboxOptions _options;
     private readonly ICurrentUser _currentUser;
 
@@ -108,7 +126,22 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
         DbContextEventData eventData,
         InterceptionResult<int> result)
     {
-        CapturePending(eventData.Context);
+        var context = eventData.Context;
+        if (context is null || IsMaterializing(context))
+            return base.SavingChanges(eventData, result);
+
+        AbortSave(context);
+
+        try
+        {
+            if (CapturePending(context) && !HasCallerTransaction(context))
+                TrackOwnedTransaction(context, context.Database.BeginTransaction());
+        }
+        catch
+        {
+            AbortSave(context);
+            throw;
+        }
 
         return base.SavingChanges(eventData, result);
     }
@@ -120,14 +153,29 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// <param name="result">The current interception result.</param>
     /// <param name="cancellationToken">A token to observe while waiting for the task to complete.</param>
     /// <returns>The unmodified interception result; this phase does not alter the save.</returns>
-    public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+    public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
         DbContextEventData eventData,
         InterceptionResult<int> result,
         CancellationToken cancellationToken = default)
     {
-        CapturePending(eventData.Context);
+        var context = eventData.Context;
+        if (context is null || IsMaterializing(context))
+            return await base.SavingChangesAsync(eventData, result, cancellationToken);
 
-        return base.SavingChangesAsync(eventData, result, cancellationToken);
+        await AbortSaveAsync(context);
+
+        try
+        {
+            if (CapturePending(context) && !HasCallerTransaction(context))
+                TrackOwnedTransaction(context, await context.Database.BeginTransactionAsync(cancellationToken));
+        }
+        catch
+        {
+            await AbortSaveAsync(context);
+            throw;
+        }
+
+        return await base.SavingChangesAsync(eventData, result, cancellationToken);
     }
 
     /// <summary>
@@ -139,7 +187,13 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// <returns>The unmodified save result.</returns>
     public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
     {
-        Materialize(eventData.Context);
+        var context = eventData.Context;
+        if (context is null || IsMaterializing(context))
+            return base.SavedChanges(eventData, result);
+
+        // A failure here surfaces through SaveChangesFailed, which rolls the local transaction back.
+        Materialize(context);
+        CommitOwnedTransaction(context);
 
         return base.SavedChanges(eventData, result);
     }
@@ -157,9 +211,128 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
         int result,
         CancellationToken cancellationToken = default)
     {
-        await MaterializeAsync(eventData.Context, cancellationToken);
+        var context = eventData.Context;
+        if (context is null || IsMaterializing(context))
+            return await base.SavedChangesAsync(eventData, result, cancellationToken);
+
+        await MaterializeAsync(context, cancellationToken);
+        await CommitOwnedTransactionAsync(context, cancellationToken);
 
         return await base.SavedChangesAsync(eventData, result, cancellationToken);
+    }
+
+    /// <summary>
+    /// Rolls back the local transaction and discards the captured entries when the save (business
+    /// or audit insert) fails.
+    /// </summary>
+    public override void SaveChangesFailed(DbContextErrorEventData eventData)
+    {
+        if (eventData.Context is { } context && !IsMaterializing(context))
+            AbortSave(context);
+
+        base.SaveChangesFailed(eventData);
+    }
+
+    /// <inheritdoc cref="SaveChangesFailed"/>
+    public override async Task SaveChangesFailedAsync(
+        DbContextErrorEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        if (eventData.Context is { } context && !IsMaterializing(context))
+            await AbortSaveAsync(context);
+
+        await base.SaveChangesFailedAsync(eventData, cancellationToken);
+    }
+
+    /// <summary>
+    /// Rolls back the local transaction and discards the captured entries when the save is cancelled.
+    /// </summary>
+    public override void SaveChangesCanceled(DbContextEventData eventData)
+    {
+        if (eventData.Context is { } context && !IsMaterializing(context))
+            AbortSave(context);
+
+        base.SaveChangesCanceled(eventData);
+    }
+
+    /// <inheritdoc cref="SaveChangesCanceled"/>
+    public override async Task SaveChangesCanceledAsync(
+        DbContextEventData eventData,
+        CancellationToken cancellationToken = default)
+    {
+        if (eventData.Context is { } context && !IsMaterializing(context))
+            await AbortSaveAsync(context);
+
+        await base.SaveChangesCanceledAsync(eventData, cancellationToken);
+    }
+
+    private static bool IsMaterializing(DbContext context) => MaterializingContexts.TryGetValue(context, out _);
+
+    /// <summary>
+    /// Whether the save already runs inside a transaction owned by the caller (explicit
+    /// <see cref="DatabaseFacade.BeginTransaction()"/> or an ambient
+    /// <see cref="System.Transactions.TransactionScope"/>), which the interceptor must not manage.
+    /// </summary>
+    private static bool HasCallerTransaction(DbContext context)
+    {
+        return context.Database.CurrentTransaction is not null ||
+               System.Transactions.Transaction.Current is not null;
+    }
+
+    private static void TrackOwnedTransaction(DbContext context, IDbContextTransaction transaction)
+    {
+        OwnedTransactions.AddOrUpdate(context, transaction);
+        context.SaveChangesFailed += AbortOnSaveChangesFailed;
+    }
+
+    private static bool TryReleaseOwnedTransaction(DbContext context, out IDbContextTransaction transaction)
+    {
+        if (!OwnedTransactions.TryGetValue(context, out transaction!))
+            return false;
+
+        OwnedTransactions.Remove(context);
+        context.SaveChangesFailed -= AbortOnSaveChangesFailed;
+        return true;
+    }
+
+    private static void CommitOwnedTransaction(DbContext context)
+    {
+        if (!TryReleaseOwnedTransaction(context, out var transaction))
+            return;
+
+        using (transaction)
+            transaction.Commit();
+    }
+
+    private static async Task CommitOwnedTransactionAsync(DbContext context, CancellationToken cancellationToken)
+    {
+        if (!TryReleaseOwnedTransaction(context, out var transaction))
+            return;
+
+        await using (transaction)
+            await transaction.CommitAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Discards the captured entries and rolls back the local transaction (if any) of the save in
+    /// flight, leaving the context ready for a new save. Disposing an uncommitted transaction rolls
+    /// it back without masking the exception that aborted the save.
+    /// </summary>
+    private static void AbortSave(DbContext context)
+    {
+        CapturedByContext.Remove(context);
+
+        if (TryReleaseOwnedTransaction(context, out var transaction))
+            transaction.Dispose();
+    }
+
+    /// <inheritdoc cref="AbortSave"/>
+    private static async ValueTask AbortSaveAsync(DbContext context)
+    {
+        CapturedByContext.Remove(context);
+
+        if (TryReleaseOwnedTransaction(context, out var transaction))
+            await transaction.DisposeAsync();
     }
 
     /// <summary>
@@ -170,9 +343,12 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// The captured entries are removed from the per-context table first, so a re-entrant save (or
     /// a subsequent save on the same context) does not observe or re-insert them. When there are no
     /// captured entries, or when the context is already inside the materialize phase, this is a
-    /// no-op. Atomicity and re-entrancy are described in the type-level remarks.
+    /// no-op. The insert runs in the transaction already active for the business save (caller's or
+    /// the local one opened in the capture phase). If it fails, the rows added here are detached so
+    /// a later save on the same context does not retry them. Atomicity and re-entrancy are described
+    /// in the type-level remarks.
     /// </remarks>
-    private void Materialize(DbContext? context)
+    private void Materialize(DbContext context)
     {
         if (!TryBeginMaterialize(context, out var entries))
             return;
@@ -184,40 +360,36 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
 
             // Primary idempotency guard: drop entries whose DedupKey already exists, so a unique
             // index violation does not invalidate the business transaction on engines that abort it.
-            var newEntries = FilterNewEntries(context!, logEntries);
+            var newEntries = FilterNewEntries(context, logEntries);
             if (newEntries.Count == 0)
                 return;
 
-            context!.Set<AuditLogEntry>().AddRange(newEntries);
+            context.Set<AuditLogEntry>().AddRange(newEntries);
 
-            if (context.Database.CurrentTransaction is not null)
+            // A DedupKey unique violation that slips past the pre-check (concurrent writer) is NOT
+            // swallowed: on PostgreSQL it aborts the whole transaction, so reporting success would
+            // let the commit silently roll the business operation back. It propagates like any other
+            // failure and the business save fails with it.
+            try
             {
-                // Enlists in the ambient transaction opened by the caller (e.g. GenericTransaction):
-                // the business save and the log insert commit or roll back together.
-                TrySaveLogChanges(context);
+                context.SaveChanges();
             }
-            else
+            catch
             {
-                // No ambient transaction: wrap the log insert in a local transaction so the already
-                // persisted business changes and the logs are all-or-nothing.
-                using var transaction = context.Database.BeginTransaction();
-
-                if (TrySaveLogChanges(context))
-                    transaction.Commit();
-                else
-                    transaction.Rollback();
+                DetachLogEntries(context, newEntries);
+                throw;
             }
         }
         finally
         {
-            EndMaterialize(context!);
+            EndMaterialize(context);
         }
     }
 
     /// <summary>
     /// Asynchronous counterpart of <see cref="Materialize"/>.
     /// </summary>
-    private async ValueTask MaterializeAsync(DbContext? context, CancellationToken cancellationToken)
+    private async ValueTask MaterializeAsync(DbContext context, CancellationToken cancellationToken)
     {
         if (!TryBeginMaterialize(context, out var entries))
             return;
@@ -229,30 +401,26 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
 
             // Primary idempotency guard: drop entries whose DedupKey already exists, so a unique
             // index violation does not invalidate the business transaction on engines that abort it.
-            var newEntries = await FilterNewEntriesAsync(context!, logEntries, cancellationToken);
+            var newEntries = await FilterNewEntriesAsync(context, logEntries, cancellationToken);
             if (newEntries.Count == 0)
                 return;
 
-            await context!.Set<AuditLogEntry>().AddRangeAsync(newEntries, cancellationToken);
+            await context.Set<AuditLogEntry>().AddRangeAsync(newEntries, cancellationToken);
 
-            if (context.Database.CurrentTransaction is not null)
+            // See Materialize: a unique violation propagates instead of being reported as success.
+            try
             {
-                await TrySaveLogChangesAsync(context, cancellationToken);
+                await context.SaveChangesAsync(cancellationToken);
             }
-            else
+            catch
             {
-                await using var transaction =
-                    await context.Database.BeginTransactionAsync(cancellationToken);
-
-                if (await TrySaveLogChangesAsync(context, cancellationToken))
-                    await transaction.CommitAsync(cancellationToken);
-                else
-                    await transaction.RollbackAsync(cancellationToken);
+                DetachLogEntries(context, newEntries);
+                throw;
             }
         }
         finally
         {
-            EndMaterialize(context!);
+            EndMaterialize(context);
         }
     }
 
@@ -261,16 +429,9 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// re-entrancy guard. Returns <c>false</c> (without raising the guard) when there is nothing to
     /// materialize or when the context is already materializing.
     /// </summary>
-    private static bool TryBeginMaterialize(DbContext? context, out List<CapturedEntry> entries)
+    private static bool TryBeginMaterialize(DbContext context, out List<CapturedEntry> entries)
     {
         entries = [];
-
-        if (context is null)
-            return false;
-
-        // A nested save triggered by the log insert must not materialize again.
-        if (MaterializingContexts.TryGetValue(context, out _))
-            return false;
 
         if (!CapturedByContext.TryGetValue(context, out var captured) || captured.Count == 0)
         {
@@ -350,9 +511,11 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// candidate keys already exist and removes them from the batch.
     /// </description></item>
     /// </list>
-    /// This pre-check is the primary guard because on some engines a unique-index violation
-    /// invalidates the whole transaction, which would otherwise abort the business operation. The
-    /// unique index itself remains the final safeguard (handled where the insert is saved).
+    /// This pre-check is the only place where duplicates are discarded. The unique index remains
+    /// the final safeguard, but a violation of it (e.g. a concurrent writer inserting the same key
+    /// between the check and the insert) fails the save instead of being swallowed: on engines that
+    /// abort the transaction on error (PostgreSQL) a swallowed violation would turn the commit into a
+    /// silent rollback of the business operation.
     /// </remarks>
     private static List<AuditLogEntry> FilterNewEntries(DbContext context, List<AuditLogEntry> logEntries)
     {
@@ -423,122 +586,18 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     }
 
     /// <summary>
-    /// Saves the pending <see cref="AuditLogEntry"/> rows, treating a <c>DedupKey</c> unique-index
-    /// violation as a silent discard so it never aborts the already persisted business operation
-    /// (Requirement 6.3).
+    /// Detaches the <see cref="AuditLogEntry"/> rows this interceptor added and that are still
+    /// pending after a failed insert, so a later save on the same context does not
+    /// retry them.
     /// </summary>
-    /// <returns>
-    /// <c>true</c> when the insert committed; <c>false</c> when it was discarded as a duplicate.
-    /// Any <see cref="DbUpdateException"/> that is not a unique-constraint violation is rethrown.
-    /// </returns>
-    private static bool TrySaveLogChanges(DbContext context)
+    private static void DetachLogEntries(DbContext context, List<AuditLogEntry> logEntries)
     {
-        try
+        foreach (var logEntry in logEntries)
         {
-            context.SaveChanges();
-            return true;
-        }
-        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
-        {
-            DetachPendingLogEntries(context);
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Asynchronous counterpart of <see cref="TrySaveLogChanges"/>.
-    /// </summary>
-    private static async Task<bool> TrySaveLogChangesAsync(
-        DbContext context,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await context.SaveChangesAsync(cancellationToken);
-            return true;
-        }
-        catch (DbUpdateException ex) when (IsUniqueConstraintViolation(ex))
-        {
-            DetachPendingLogEntries(context);
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Detaches the <see cref="AuditLogEntry"/> rows left pending after a discarded insert so a
-    /// later save on the same context does not retry them.
-    /// </summary>
-    private static void DetachPendingLogEntries(DbContext context)
-    {
-        foreach (var entry in context.ChangeTracker.Entries<AuditLogEntry>().ToList())
-        {
+            var entry = context.Entry(logEntry);
             if (entry.State == EntityState.Added)
                 entry.State = EntityState.Detached;
         }
-    }
-
-    /// <summary>
-    /// Determines whether a <see cref="DbUpdateException"/> was caused by a unique-constraint /
-    /// unique-index violation (the <c>DedupKey</c> duplicate case), as opposed to any other update
-    /// error which must still surface.
-    /// </summary>
-    /// <remarks>
-    /// The check is provider-agnostic: it scans the exception chain for the vendor error names and
-    /// SQLSTATE codes that SQL Server, PostgreSQL (Npgsql) and MySQL (Pomelo/MySqlConnector) use to
-    /// report a unique-constraint violation, without taking a hard dependency on any provider.
-    /// </remarks>
-    private static bool IsUniqueConstraintViolation(DbUpdateException exception)
-    {
-        for (Exception? current = exception.InnerException; current is not null; current = current.InnerException)
-        {
-            var typeName = current.GetType().Name;
-
-            // PostgreSQL (Npgsql): SqlState "23505" (unique_violation).
-            if (TryGetStringMember(current, "SqlState") is { } sqlState &&
-                sqlState == "23505")
-            {
-                return true;
-            }
-
-            // SQL Server (Microsoft.Data.SqlClient): error numbers 2601 / 2627.
-            if (typeName == "SqlException" &&
-                TryGetIntMember(current, "Number") is 2601 or 2627)
-            {
-                return true;
-            }
-
-            // MySQL (MySqlConnector): error number 1062 (ER_DUP_ENTRY).
-            if (typeName == "MySqlException" &&
-                TryGetIntMember(current, "Number") is 1062)
-            {
-                return true;
-            }
-
-            // Provider-agnostic fallback: SQLite and other providers surface the duplicate through
-            // the exception message (e.g. "UNIQUE constraint failed").
-            var message = current.Message;
-            if (message.Contains("UNIQUE constraint failed", StringComparison.OrdinalIgnoreCase) ||
-                message.Contains("duplicate key", StringComparison.OrdinalIgnoreCase) ||
-                message.Contains("unique constraint", StringComparison.OrdinalIgnoreCase) ||
-                message.Contains("duplicate entry", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string? TryGetStringMember(object source, string memberName)
-    {
-        var property = source.GetType().GetProperty(memberName);
-        return property?.GetValue(source) as string;
-    }
-
-    private static int? TryGetIntMember(object source, string memberName)
-    {
-        var property = source.GetType().GetProperty(memberName);
-        return property?.GetValue(source) as int?;
     }
 
     /// <summary>
@@ -553,16 +612,10 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
     /// resolution is deferred to the materialize phase, using the same captured entity reference.
     /// </remarks>
     /// <param name="context">The context whose change tracker is being inspected.</param>
-    private static void CapturePending(DbContext? context)
+    /// <returns><c>true</c> when at least one auditable entry was captured.</returns>
+    private static bool CapturePending(DbContext context)
     {
-        if (context is null)
-            return;
-
-        // Skip the nested save that inserts the AuditLogEntry rows: it must not be audited.
-        if (MaterializingContexts.TryGetValue(context, out _))
-            return;
-
-        var captured = CapturedByContext.GetValue(context, _ => []);
+        var captured = new List<CapturedEntry>();
 
         foreach (var entry in context.ChangeTracker.Entries())
         {
@@ -585,6 +638,12 @@ public sealed class AuditOutboxSaveChangesInterceptor : SaveChangesInterceptor
 
             captured.Add(new CapturedEntry(entity, source.Value, action, content));
         }
+
+        if (captured.Count == 0)
+            return false;
+
+        CapturedByContext.AddOrUpdate(context, captured);
+        return true;
     }
 
     /// <summary>
