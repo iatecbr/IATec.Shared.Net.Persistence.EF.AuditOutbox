@@ -327,8 +327,16 @@ The `AuditLogEntry` rows are inserted within the **same unit of work** as the bu
 
 - **With an ambient transaction** (e.g. opened by `GenericTransaction.BeginTransaction()`): the
   insert enlists in it. A `commit` persists business + audit; a `rollback` discards both.
-- **Without an ambient transaction:** the interceptor opens a **local** transaction so the business
-  save and the log insert are all-or-nothing.
+- **Without an ambient transaction:** the interceptor opens a **local** transaction before the
+  business statements run, inserts the logs in it and commits only after both succeed; any failure
+  or cancellation rolls back both, so the business save and the log insert are all-or-nothing.
+
+`SaveChanges(acceptAllChangesOnSuccess: false)` is supported: every business statement runs exactly
+once, the audit rows are inserted in the same transaction, and the business entities stay
+`Added`/`Modified`/`Deleted` until you call `ChangeTracker.AcceptAllChanges()`. **Limit:** with
+EF Core's retrying execution strategy enabled (e.g. `EnableRetryOnFailure`) and no caller
+transaction, the flag cannot be observed by the interceptor and the changes are accepted on success
+(still written exactly once).
 
 ```csharp
 public class ProductTransaction(ApplicationDbContext context)
@@ -361,8 +369,21 @@ levels:
 
 1. **Pre-check** before inserting: `DedupKey`s that already exist (and duplicates within the same
    batch) are discarded.
-2. **Unique index** as the final safeguard: if a uniqueness violation still occurs, it is treated as
-   a **silent discard** without aborting the business operation.
+2. **Unique index** as the final safeguard: if a uniqueness violation still occurs (e.g. a
+   concurrent writer inserted the same key after the pre-check), it is **not** swallowed. The save
+   fails with the `DbUpdateException` and the business operation is rolled back with it, because on
+   engines such as PostgreSQL the violation aborts the whole transaction and a silent discard would
+   turn the commit into a silent rollback. Retry the unit of work; the pre-check then drops the key.
+
+**Retrying after a failed save.** When the audit insert fails, the whole unit is rolled back in the
+database, but EF Core has already accepted the business changes in the change tracker. Calling
+`SaveChanges()` again on the same context therefore finds nothing to save and returns `0` without
+error. To retry, re-create the entities (or `ChangeTracker.Clear()` and add them again) and save
+again; do not rely on a plain second `SaveChanges()` call.
+
+If EF Core's retrying execution strategy is enabled, run the complete unit of work inside
+`DbContext.Database.CreateExecutionStrategy().ExecuteAsync(...)`: retries must include the
+transaction and both saves, not just one `SaveChangesAsync` call.
 
 ---
 

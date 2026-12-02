@@ -327,8 +327,17 @@ Los `AuditLogEntry` se insertan en la **misma unidad de trabajo** que la operaci
 
 - **Con transacción ambiental** (p.ej. abierta por `GenericTransaction.BeginTransaction()`): el
   insert se enlista en ella. Un `commit` persiste negocio + auditoría; un `rollback` descarta ambos.
-- **Sin transacción ambiental:** el interceptor abre una transacción **local** para que el guardado
-  de negocio y la inserción de los logs sean todo-o-nada.
+- **Sin transacción ambiental:** el interceptor abre una transacción **local** antes de ejecutar
+  las sentencias de negocio, inserta los logs en ella y solo hace commit cuando ambos tienen éxito;
+  cualquier fallo o cancelación revierte ambos, así el guardado de negocio y la inserción de los
+  logs son todo-o-nada.
+
+`SaveChanges(acceptAllChangesOnSuccess: false)` está soportado: cada sentencia de negocio se ejecuta
+una sola vez, los registros de auditoría se insertan en la misma transacción y las entidades de
+negocio siguen `Added`/`Modified`/`Deleted` hasta que llame a `ChangeTracker.AcceptAllChanges()`.
+**Límite:** con la estrategia de reintentos de EF Core habilitada (p. ej. `EnableRetryOnFailure`) y
+sin transacción del llamador, el interceptor no puede observar el flag y los cambios se aceptan al
+finalizar con éxito (igualmente se escriben una sola vez).
 
 ```csharp
 public class ProductTransaction(ApplicationDbContext context)
@@ -361,8 +370,23 @@ niveles:
 
 1. **Pre-chequeo** antes de insertar: se descartan los `DedupKey` que ya existen (y los repetidos
    dentro del mismo lote).
-2. **Índice único** como última barrera: si aún así ocurre una violación de unicidad, se trata como
-   **descarte silencioso** sin abortar la operación de negocio.
+2. **Índice único** como última barrera: si aún así ocurre una violación de unicidad (p. ej. otro
+   escritor concurrente insertó la misma clave después del pre-chequeo), **no** se silencia. El
+   guardado falla con la `DbUpdateException` y la operación de negocio se revierte con él, porque en
+   motores como PostgreSQL la violación aborta toda la transacción y un descarte silencioso
+   convertiría el commit en un rollback silencioso. Reintente la unidad de trabajo; el pre-chequeo
+   descartará entonces la clave.
+
+**Reintento tras un guardado fallido.** Cuando falla la inserción de auditoría, toda la unidad se
+revierte en la base de datos, pero EF Core ya aceptó los cambios de negocio en el seguimiento de
+cambios. Llamar de nuevo a `SaveChanges()` en el mismo contexto no encuentra nada que guardar y
+devuelve `0` sin error. Para reintentar, vuelva a crear las entidades (o use
+`ChangeTracker.Clear()` y agréguelas de nuevo) y guarde otra vez; no confíe en una segunda llamada
+simple a `SaveChanges()`.
+
+Si está habilitada la estrategia de reintentos de EF Core, ejecute la unidad de trabajo completa
+con `DbContext.Database.CreateExecutionStrategy().ExecuteAsync(...)`: los reintentos deben incluir
+la transacción y ambos guardados, no solo una llamada a `SaveChangesAsync`.
 
 ---
 

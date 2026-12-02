@@ -5,6 +5,7 @@ using IATec.Shared.Persistence.EF.AuditOutbox.Interception;
 using IATec.Shared.Persistence.EF.AuditOutbox.Persistence;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace IATec.Shared.Persistence.EF.AuditOutbox.Tests.Fakes;
 
@@ -36,6 +37,10 @@ internal sealed class AuditableTestDbContext : DbContext
 
     public DbSet<TestAuditableEntity> Entities => Set<TestAuditableEntity>();
 
+    public DbSet<TestConstantAuditableEntity> ConstantEntities => Set<TestConstantAuditableEntity>();
+
+    public DbSet<TestOwnedAuditableEntity> OwnedEntities => Set<TestOwnedAuditableEntity>();
+
     public DbSet<AuditLogEntry> AuditLogEntries => Set<AuditLogEntry>();
 
     public static AuditOutboxOptions DefaultOptions() => new()
@@ -55,10 +60,12 @@ internal sealed class AuditableTestDbContext : DbContext
     /// </param>
     /// <param name="options">Optional outbox options; defaults to <see cref="DefaultOptions"/>.</param>
     /// <param name="currentUser">Optional current user; defaults to a fixed test user.</param>
+    /// <param name="additionalInterceptor">Optional extra interceptor (e.g. a command interceptor injecting a fault).</param>
     public static AuditableTestDbContext CreateInMemory(
         bool createSchema = true,
         AuditOutboxOptions? options = null,
-        ICurrentUser? currentUser = null)
+        ICurrentUser? currentUser = null,
+        IInterceptor? additionalInterceptor = null)
     {
         var connection = new SqliteConnection("DataSource=:memory:");
         connection.Open();
@@ -67,10 +74,14 @@ internal sealed class AuditableTestDbContext : DbContext
             options ?? DefaultOptions(),
             currentUser ?? new TestCurrentUser());
 
-        var builderOptions = new DbContextOptionsBuilder<AuditableTestDbContext>()
+        var optionsBuilder = new DbContextOptionsBuilder<AuditableTestDbContext>()
             .UseSqlite(connection)
-            .AddInterceptors(interceptor)
-            .Options;
+            .AddInterceptors(interceptor);
+
+        if (additionalInterceptor is not null)
+            optionsBuilder.AddInterceptors(additionalInterceptor);
+
+        var builderOptions = optionsBuilder.Options;
 
         var context = new AuditableTestDbContext(builderOptions, connection, interceptor);
 
@@ -82,20 +93,8 @@ internal sealed class AuditableTestDbContext : DbContext
         return context;
     }
 
-    protected override void OnModelCreating(ModelBuilder modelBuilder)
-    {
-        modelBuilder.Entity<TestAuditableEntity>(entity =>
-        {
-            entity.ToTable("TestAuditableEntity");
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.Id).ValueGeneratedOnAdd();
-            entity.Property(e => e.Name);
-        });
-
-        // Apply the real AuditLogEntry mapping so the table, column shape and unique DedupKey index
-        // match production exactly.
-        modelBuilder.ApplyConfiguration(new AuditLogEntryConfiguration());
-    }
+    protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+        AuditableTestModel.Configure(modelBuilder);
 
     public override void Dispose()
     {
